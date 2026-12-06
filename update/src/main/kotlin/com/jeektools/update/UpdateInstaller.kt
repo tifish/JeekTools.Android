@@ -96,17 +96,25 @@ class UpdateInstaller(
     fun validate(info: UpdateInfo, apk: File) {
         if (info.sizeBytes <= 0 || apk.length() != info.sizeBytes) throw UpdateFailure("size_mismatch")
         if (info.sha256 != null && !sha256(apk).equals(info.sha256, true)) throw UpdateFailure("digest_mismatch")
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNATURES
+        }
         @Suppress("DEPRECATION")
-        val archive = pm.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+        val archive = pm.getPackageArchiveInfo(apk.absolutePath, flags)
             ?: throw UpdateFailure("invalid_apk")
         @Suppress("DEPRECATION")
-        val installed = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        val installed = pm.getPackageInfo(context.packageName, flags)
         if (archive.packageName != context.packageName) throw UpdateFailure("package_mismatch")
-        if (archive.longVersionCode != info.versionCode.toLong() || archive.longVersionCode <= installed.longVersionCode) {
+        val archiveVersion = versionCodeOf(archive)
+        val installedVersion = versionCodeOf(installed)
+        if (archiveVersion != info.versionCode.toLong() || archiveVersion <= installedVersion) {
             throw UpdateFailure("version_mismatch")
         }
-        val incoming = archive.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet()
-        val current = installed.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet()
+        val incoming = signaturesOf(archive)
+        val current = signaturesOf(installed)
         if (incoming.isNullOrEmpty() || incoming != current) throw UpdateFailure("signature_mismatch")
     }
 
@@ -124,13 +132,22 @@ class UpdateInstaller(
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(context.packageName)
             setSize(apk.length())
-            setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
             if (Build.VERSION.SDK_INT >= 33) setPackageSource(PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE)
         }
         val id = installer.createSession(params)
         val capability = UUID.randomUUID().toString()
         record.put("sessionId", id).put("capability", capability)
-            .put("requireUserAction", PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            .put(
+                "requireUserAction",
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED
+                } else {
+                    JSONObject.NULL
+                },
+            )
             .put("confirmationSeen", false).remove("status")
         record.remove("reason")
         event("writing")
@@ -143,11 +160,13 @@ class UpdateInstaller(
                 val intent = (if (receiverClass != null) Intent(context, receiverClass) else Intent().setPackage(context.packageName))
                     .setAction(statusAction)
                     .setData(callbackUri(id, capability))
+                val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
                 val pending = PendingIntent.getBroadcast(
                     context,
                     id,
                     intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+                    pendingFlags,
                 )
                 event("submitted")
                 state.value = UpdateState.Installing(info)
@@ -264,15 +283,21 @@ class UpdateInstaller(
 
     @Synchronized
     fun diagnostics(): JSONObject {
-        val source = runCatching { pm.getInstallSourceInfo(context.packageName) }.getOrNull()
+        val source = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { pm.getInstallSourceInfo(context.packageName) }.getOrNull()
+        } else {
+            null
+        }
+        val withoutUserAction = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            context.checkSelfPermission(Manifest.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION) == PackageManager.PERMISSION_GRANTED
         return JSONObject().put("schema", 1).put("android", Build.VERSION.RELEASE)
             .put("api", Build.VERSION.SDK_INT).put("targetSdk", context.applicationInfo.targetSdkVersion)
             .put("package", context.packageName).put("installedVersion", installedVersion())
             .put("canRequestPackageInstalls", canInstall())
-            .put("withoutUserActionPermission", context.checkSelfPermission(Manifest.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION) == PackageManager.PERMISSION_GRANTED)
-            .put("installer", source?.installingPackageName ?: JSONObject.NULL)
-            .put("initiatingPackage", source?.initiatingPackageName ?: JSONObject.NULL)
-            .put("originatingPackage", source?.originatingPackageName ?: JSONObject.NULL)
+            .put("withoutUserActionPermission", withoutUserAction)
+            .put("installer", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) source?.installingPackageName ?: JSONObject.NULL else JSONObject.NULL)
+            .put("initiatingPackage", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) source?.initiatingPackageName ?: JSONObject.NULL else JSONObject.NULL)
+            .put("originatingPackage", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) source?.originatingPackageName ?: JSONObject.NULL else JSONObject.NULL)
             .put("updateOwner", if (Build.VERSION.SDK_INT >= 34) source?.updateOwnerPackageName ?: JSONObject.NULL else JSONObject.NULL)
             .put("packageSource", if (Build.VERSION.SDK_INT >= 33) source?.packageSource ?: JSONObject.NULL else JSONObject.NULL)
             .put("selfUpdate", true)
@@ -321,8 +346,20 @@ class UpdateInstaller(
 
     private fun installedVersion(): Long {
         @Suppress("DEPRECATION")
-        return pm.getPackageInfo(context.packageName, 0).longVersionCode
+        return versionCodeOf(pm.getPackageInfo(context.packageName, 0))
     }
+
+    private fun versionCodeOf(info: android.content.pm.PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+        else @Suppress("DEPRECATION") info.versionCode.toLong()
+
+    private fun signaturesOf(info: android.content.pm.PackageInfo): Set<String>? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet()
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures?.map { it.toCharsString() }?.toSet()
+        }
 
     private fun alreadyInstalled(info: UpdateInfo): Boolean {
         val installed = installedVersion()
