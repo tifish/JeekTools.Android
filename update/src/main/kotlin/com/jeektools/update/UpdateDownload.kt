@@ -31,6 +31,7 @@ class UpdateDownload(
     context: Context,
     private val installer: UpdateInstaller,
     private val userAgent: String = "JeekTools.Update/1.0",
+    private val customBackend: CustomUpdateBackend? = null,
 ) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val transfer = Mutex()
@@ -93,6 +94,26 @@ class UpdateDownload(
             requireWifi()
             file.parentFile!!.mkdirs()
             val partial = File(file.parentFile, "update.apk.part")
+
+            if (customBackend != null && customBackend.handles(info)) {
+                partial.delete()
+                try {
+                    requireWifi()
+                    customBackend.downloadTo(info, partial, automatic) { rawProgress ->
+                        requireWifi()
+                        val progress = rawProgress.coerceIn(0f, 1f)
+                        _status.value = UpdateDownloadStatus(info.versionCode, progress)
+                        installer.downloadProgress(info, progress)
+                    }
+                    installer.validate(info, partial)
+                    Files.move(partial.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                    _status.value = UpdateDownloadStatus(info.versionCode, ready = true)
+                    return@withContext file
+                } finally {
+                    partial.delete()
+                    if (!_status.value.ready) _status.value = UpdateDownloadStatus(info.versionCode)
+                }
+            }
 
             val candidates = orderCandidates(
                 (listOf(info.apkUrl) + info.fallbackApkUrls).distinct(),

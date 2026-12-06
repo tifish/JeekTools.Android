@@ -24,6 +24,7 @@ class AppUpdater(
     private val preferences: UpdatePreferencesStore,
     val installer: UpdateInstaller,
     val downloads: UpdateDownload,
+    private val customBackend: CustomUpdateBackend? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val state: StateFlow<UpdateState> = installer.state.asStateFlow()
@@ -49,7 +50,10 @@ class AppUpdater(
         delayedCheck = scope.launch { delay(5_000); checkIfDue() }
     }
 
-    /** Startup, foreground and Wi-Fi return share the daily check and short failure backoff. */
+    val isUsingPairedBackend: Boolean
+        get() = customBackend?.isActive() == true
+
+    /** Startup, foreground and Wi-Fi return share the check interval and short failure backoff. */
     suspend fun checkIfDue() = checking.withLock {
         installer.reconcile()
         val current = preferences.current()
@@ -58,10 +62,18 @@ class AppUpdater(
         if (!current.autoUpdateCheck) return@withLock
         if (state.value != UpdateState.Idle) return@withLock
         val now = System.currentTimeMillis()
-        if (now - current.lastUpdateCheck in 0 until config.checkIntervalMs ||
+        val interval = if (isUsingPairedBackend) config.pairedCheckIntervalMs else config.checkIntervalMs
+        if (now - current.lastUpdateCheck in 0 until interval ||
             now - lastAutomaticAttempt in 0 until config.retryIntervalMs) return@withLock
         lastAutomaticAttempt = now
-        val info = latestOrNull() ?: return@withLock
+        val info = when (val outcome = fetchLatestOutcome()) {
+            is FetchOutcome.Found -> outcome.info
+            FetchOutcome.None -> {
+                preferences.setLastUpdateCheck(System.currentTimeMillis())
+                return@withLock
+            }
+            FetchOutcome.Failed -> return@withLock
+        }
         preferences.setLastUpdateCheck(System.currentTimeMillis())
         if (state.value == UpdateState.Idle && info.versionCode > config.currentVersionCode && info.versionCode != current.skippedUpdateVersion) {
             if (installer.offer(info)) prepareDownload(info)
@@ -70,7 +82,14 @@ class AppUpdater(
 
     /** Manual check from Settings: ignores check interval and skipped version. */
     suspend fun checkNow(): CheckResult = checking.withLock {
-        val info = latestOrNull() ?: return@withLock CheckResult.FAILED
+        val info = when (val outcome = fetchLatestOutcome()) {
+            is FetchOutcome.Found -> outcome.info
+            FetchOutcome.None -> {
+                preferences.setLastUpdateCheck(System.currentTimeMillis())
+                return@withLock CheckResult.UP_TO_DATE
+            }
+            FetchOutcome.Failed -> return@withLock CheckResult.FAILED
+        }
         preferences.setLastUpdateCheck(System.currentTimeMillis())
         if (info.versionCode <= config.currentVersionCode) return@withLock CheckResult.UP_TO_DATE
         if (state.value is UpdateState.Installing || state.value is UpdateState.Downloading ||
@@ -81,18 +100,31 @@ class AppUpdater(
         CheckResult.UPDATE_AVAILABLE
     }
 
-    private suspend fun latestOrNull(): UpdateInfo? = try {
-        ManifestClient.fetchLatest(
-            sources = config.sources,
-            userAgent = config.userAgent,
-            timeoutMs = config.manifestTimeoutMs,
-            graceMs = config.newerGraceMs,
-        )
+    private sealed interface FetchOutcome {
+        data class Found(val info: UpdateInfo) : FetchOutcome
+        data object None : FetchOutcome
+        data object Failed : FetchOutcome
+    }
+
+    private suspend fun fetchLatestOutcome(): FetchOutcome = try {
+        val backend = customBackend
+        if (backend != null && backend.isActive()) {
+            val paired = backend.fetchLatest()
+            if (paired != null) FetchOutcome.Found(paired) else FetchOutcome.None
+        } else {
+            val online = ManifestClient.fetchLatest(
+                sources = config.sources,
+                userAgent = config.userAgent,
+                timeoutMs = config.manifestTimeoutMs,
+                graceMs = config.newerGraceMs,
+            )
+            if (online != null) FetchOutcome.Found(online) else FetchOutcome.Failed
+        }
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (error: Exception) {
         Log.i(TAG, "update check failed: ${error.javaClass.simpleName}")
-        null
+        FetchOutcome.Failed
     }
 
     @Synchronized
@@ -146,15 +178,17 @@ class AppUpdater(
         downloadAndInstall(pending.info)
     }
 
-    fun diagnostics(): JSONObject = installer.diagnostics().put(
-        "download",
-        JSONObject()
-            .put("wifiConnected", downloads.wifi.value != null)
-            .put("automaticEnabled", downloads.automaticEnabled)
-            .put("versionCode", downloads.status.value.versionCode)
-            .put("ready", downloads.status.value.ready)
-            .put("progress", downloads.status.value.progress ?: JSONObject.NULL),
-    )
+    fun diagnostics(): JSONObject = installer.diagnostics()
+        .put("sourceMode", if (isUsingPairedBackend) "paired_pc" else "online")
+        .put(
+            "download",
+            JSONObject()
+                .put("wifiConnected", downloads.wifi.value != null)
+                .put("automaticEnabled", downloads.automaticEnabled)
+                .put("versionCode", downloads.status.value.versionCode)
+                .put("ready", downloads.status.value.ready)
+                .put("progress", downloads.status.value.progress ?: JSONObject.NULL),
+        )
 
     private companion object {
         const val TAG = "AppUpdater"

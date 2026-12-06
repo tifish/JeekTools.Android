@@ -1,6 +1,7 @@
 package com.jeektools.update
 
 import kotlinx.coroutines.flow.Flow
+import java.io.File
 
 /** A fixed-URL release download mirror (CNB or GitHub). */
 data class ReleaseSource(
@@ -89,12 +90,43 @@ interface UpdatePreferencesStore {
     suspend fun setSkippedUpdateVersion(versionCode: Int)
 }
 
+/**
+ * Optional custom update backend (such as a paired PC server over pinned TLS).
+ * When [isActive] returns true, [AppUpdater] exclusively checks and downloads updates
+ * through this backend instead of querying public CNB/GitHub mirrors.
+ */
+interface CustomUpdateBackend {
+    /** True when the phone is connected/paired with a PC server and should update only from it. */
+    fun isActive(): Boolean
+
+    /** True when [info] should be downloaded via [downloadTo] rather than HTTP mirrors. */
+    fun handles(info: UpdateInfo): Boolean = isActive()
+
+    /**
+     * Queries the paired PC for its offered Android APK release.
+     * Returns null when the PC is reachable but has no APK deployed; throws on network/protocol failure.
+     */
+    suspend fun fetchLatest(): UpdateInfo?
+
+    /**
+     * Downloads the APK for [info] into [destination], reporting progress in 0f..1f.
+     * Implementations should check cancellation and invoke [onProgress] periodically.
+     */
+    suspend fun downloadTo(
+        info: UpdateInfo,
+        destination: File,
+        automatic: Boolean,
+        onProgress: (Float) -> Unit,
+    )
+}
+
 /** Configuration for [AppUpdater] and [UpdateDownload]. */
 data class UpdateConfig(
     val sources: List<ReleaseSource>,
     val currentVersionCode: Int,
     val userAgent: String,
     val checkIntervalMs: Long = 24 * 60 * 60 * 1000L,
+    val pairedCheckIntervalMs: Long = 10 * 60 * 1000L,
     val retryIntervalMs: Long = 5 * 60 * 1000L,
     val manifestTimeoutMs: Int = 5_000,
     val newerGraceMs: Long = 400L,
