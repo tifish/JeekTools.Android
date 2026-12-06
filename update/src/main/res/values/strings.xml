@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="jeektools_update_cancelled">Update cancelled. You can retry.</string>
+    <string name="jeektools_update_signature_mismatch">The APK signing identity does not match this installation. Download a release from the same distributor.</string>
+    <string name="jeektools_update_invalid_package">The downloaded APK does not match the expected package, version or checksum. Please check for updates again.</string>
+    <string name="jeektools_update_interrupted">The previous update was interrupted. Retry to continue with the downloaded APK.</string>
+    <string name="jeektools_update_install_error">Android did not complete the update. Check free space and installation settings, then retry.</string>
+</resources>

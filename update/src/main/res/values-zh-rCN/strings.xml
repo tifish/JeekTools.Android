@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="jeektools_update_cancelled">已取消更新，可以重试。</string>
+    <string name="jeektools_update_signature_mismatch">安装包签名与当前版本不一致，请从同一发布渠道获取更新。</string>
+    <string name="jeektools_update_invalid_package">下载的安装包与预期包名、版本或校验值不符，请重新检查更新。</string>
+    <string name="jeektools_update_interrupted">上次更新被中断，可以重试并继续使用已下载的安装包。</string>
+    <string name="jeektools_update_install_error">Android 未完成更新。请检查剩余空间和安装权限后重试。</string>
+</resources>
