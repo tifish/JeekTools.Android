@@ -2,8 +2,16 @@ plugins {
     id("com.android.library")
 }
 
+// AGP 9+ ships built-in Kotlin support; AGP 8.x requires applying kotlin-android explicitly.
+if (extensions.findByName("kotlin") == null) {
+    apply(plugin = "org.jetbrains.kotlin.android")
+}
+
 val resolvedCompileSdk = providers.gradleProperty("jeektools.compileSdk").orNull?.toIntOrNull() ?: 37
 val resolvedMinSdk = providers.gradleProperty("jeektools.minSdk").orNull?.toIntOrNull() ?: 31
+val resolvedJavaVersion = JavaVersion.toVersion(
+    providers.gradleProperty("jeektools.javaVersion").orNull?.toIntOrNull() ?: 17
+)
 
 android {
     namespace = "com.jeektools.update"
@@ -15,8 +23,8 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        sourceCompatibility = resolvedJavaVersion
+        targetCompatibility = resolvedJavaVersion
     }
 }
 
