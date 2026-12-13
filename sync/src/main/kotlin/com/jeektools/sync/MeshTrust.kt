@@ -356,8 +356,8 @@ object MeshTrust {
     fun isValidEndpoint(ep: JSONObject?): Boolean {
         if (ep == null) return false
         val host = ep.optString("host").trim()
-        val port = ep.optInt("port", 0)
-        return host.length in 1..253 && port in 1..65535
+        val port = ep.optLong("port", 0L)
+        return host.length in 1..253 && port in 1L..65535L
     }
 
     fun isConnectable(entry: JSONObject): Boolean {

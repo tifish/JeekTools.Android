@@ -63,7 +63,7 @@ class UpdateDownload(
     private fun wifiNetwork(): Network? = connectivity.activeNetwork?.takeIf {
         val caps = connectivity.getNetworkCapabilities(it)
         caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
-            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
