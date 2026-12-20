@@ -9,8 +9,6 @@ import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.util.Locale
 import java.util.UUID
-import org.json.JSONArray
-import org.json.JSONObject
 
 /** A `host:port` candidate returned by LAN discovery. */
 data class LanEndpoint(val host: String, val port: Int) {
@@ -54,13 +52,12 @@ object LanDiscovery {
         if (fpPrefix.length < 8) return emptyList()
 
         val nonce = UUID.randomUUID().toString().replace("-", "").take(12)
-        val payload = JSONObject()
-            .put("type", "probe")
-            .put("service", service)
-            .put("fpPrefix", fpPrefix)
-            .put("nonce", nonce)
-            .toString()
-            .toByteArray(Charsets.UTF_8)
+        val payload = buildFlatJson(
+            "type" to "probe",
+            "service" to service,
+            "fpPrefix" to fpPrefix,
+            "nonce" to nonce,
+        ).toByteArray(Charsets.UTF_8)
 
         return runCatching {
             DatagramSocket(null).use { socket ->
@@ -86,25 +83,21 @@ object LanDiscovery {
                     }
 
                     val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
-                    val obj = runCatching { JSONObject(text) }.getOrNull() ?: continue
-                    if (!obj.optString("type").equals("reply", ignoreCase = true)) continue
-                    if (!obj.optString("service").equals(service, ignoreCase = true)) continue
-                    if (obj.optString("nonce") != nonce) continue
-                    val replyFp = obj.optString("fp").trim().lowercase(Locale.ROOT)
+                    val obj = parseJsonObject(text) ?: continue
+                    if (!obj.str("type").equals("reply", ignoreCase = true)) continue
+                    if (!obj.str("service").equals(service, ignoreCase = true)) continue
+                    if (obj.str("nonce") != nonce) continue
+                    val replyFp = obj.str("fp").trim().lowercase(Locale.ROOT)
                     if (replyFp.isNotEmpty() && !replyFp.startsWith(fpPrefix)) continue
 
-                    val port = obj.optInt("port", 0)
+                    val port = obj.intVal("port")
                     val senderIp = packet.address?.hostAddress
                     if (port in 1..65535 && !senderIp.isNullOrBlank() && isPrivateLanIp(senderIp)) {
                         found += LanEndpoint(senderIp, port)
                     }
-                    val hostsArray: JSONArray? = obj.optJSONArray("hosts")
-                    if (hostsArray != null) {
-                        for (i in 0 until hostsArray.length()) {
-                            val raw = hostsArray.optString(i).trim()
-                            parseEndpoint(raw)?.let { ep ->
-                                if (isPrivateLanIp(ep.host)) found += ep
-                            }
+                    for (raw in obj.strList("hosts")) {
+                        parseEndpoint(raw)?.let { ep ->
+                            if (isPrivateLanIp(ep.host)) found += ep
                         }
                     }
                     if (found.isNotEmpty()) break
@@ -127,12 +120,11 @@ object LanDiscovery {
         defaultName: String = "Desktop",
     ): List<DiscoveredLanServer> {
         val nonce = UUID.randomUUID().toString().replace("-", "").take(12)
-        val payload = JSONObject()
-            .put("type", "discover")
-            .put("service", service)
-            .put("nonce", nonce)
-            .toString()
-            .toByteArray(Charsets.UTF_8)
+        val payload = buildFlatJson(
+            "type" to "discover",
+            "service" to service,
+            "nonce" to nonce,
+        ).toByteArray(Charsets.UTF_8)
 
         return runCatching {
             DatagramSocket(null).use { socket ->
@@ -158,29 +150,25 @@ object LanDiscovery {
                     }
 
                     val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
-                    val obj = runCatching { JSONObject(text) }.getOrNull() ?: continue
-                    if (!obj.optString("type").equals("discover_reply", ignoreCase = true)) continue
-                    if (!obj.optString("service").equals(service, ignoreCase = true)) continue
-                    if (obj.optString("nonce") != nonce) continue
+                    val obj = parseJsonObject(text) ?: continue
+                    if (!obj.str("type").equals("discover_reply", ignoreCase = true)) continue
+                    if (!obj.str("service").equals(service, ignoreCase = true)) continue
+                    if (obj.str("nonce") != nonce) continue
 
-                    val fp = obj.optString("fp").trim().uppercase(Locale.ROOT)
-                    val port = obj.optInt("port", 0)
+                    val fp = obj.str("fp").trim().uppercase(Locale.ROOT)
+                    val port = obj.intVal("port")
                     if (!MeshTrust.isValidHex64(fp) || port !in 1..65535) continue
 
-                    val serverId = obj.optString("serverId").trim()
-                    val name = obj.optString("name").trim().ifEmpty { defaultName }
+                    val serverId = obj.str("serverId").trim()
+                    val name = obj.str("name").trim().ifEmpty { defaultName }
                     val candidateHosts = LinkedHashSet<String>()
                     val senderIp = packet.address?.hostAddress
                     if (!senderIp.isNullOrBlank()) {
                         candidateHosts += "$senderIp:$port"
                     }
-                    val hostsArray: JSONArray? = obj.optJSONArray("hosts")
-                    if (hostsArray != null) {
-                        for (i in 0 until hostsArray.length()) {
-                            val raw = hostsArray.optString(i).trim()
-                            parseEndpoint(raw)?.let { ep ->
-                                if (isPrivateLanIp(ep.host)) candidateHosts += ep.toHostPort()
-                            }
+                    for (raw in obj.strList("hosts")) {
+                        parseEndpoint(raw)?.let { ep ->
+                            if (isPrivateLanIp(ep.host)) candidateHosts += ep.toHostPort()
                         }
                     }
                     if (candidateHosts.isEmpty()) continue
@@ -282,6 +270,152 @@ object LanDiscovery {
             } catch (_: Throwable) {
                 // Ignore unreachable interface.
             }
+        }
+    }
+
+    // Minimal dependency-free JSON encoder/decoder so LanDiscovery works in plain JVM unit tests
+    // without requiring org.json or kotlinx.serialization on consumer test classpaths.
+    private fun buildFlatJson(vararg entries: Pair<String, String>): String =
+        entries.joinToString(prefix = "{", postfix = "}", separator = ",") { (k, v) ->
+            "\"${escapeJson(k)}\":\"${escapeJson(v)}\""
+        }
+
+    private fun escapeJson(value: String): String {
+        val sb = StringBuilder(value.length)
+        for (ch in value) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch.code < 0x20) sb.append(String.format(Locale.ROOT, "\\u%04x", ch.code)) else sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun Map<String, Any?>.str(key: String): String = (this[key] as? String).orEmpty()
+
+    private fun Map<String, Any?>.intVal(key: String): Int = (this[key] as? Number)?.toInt() ?: 0
+
+    private fun Map<String, Any?>.strList(key: String): List<String> =
+        (this[key] as? List<*>)?.mapNotNull { (it as? String)?.trim()?.takeIf(String::isNotEmpty) }.orEmpty()
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseJsonObject(text: String): Map<String, Any?>? =
+        runCatching { MiniJsonParser(text).parseRootObject() }.getOrNull()
+
+    private class MiniJsonParser(private val s: String) {
+        private var pos = 0
+
+        fun parseRootObject(): Map<String, Any?>? {
+            skipWs()
+            if (pos >= s.length || s[pos] != '{') return null
+            val obj = parseObject()
+            skipWs()
+            return if (pos == s.length) obj else null
+        }
+
+        private fun skipWs() {
+            while (pos < s.length && s[pos].isWhitespace()) pos++
+        }
+
+        private fun parseValue(): Any? {
+            skipWs()
+            if (pos >= s.length) throw IllegalArgumentException("EOF")
+            return when (s[pos]) {
+                '{' -> parseObject()
+                '[' -> parseArray()
+                '"' -> parseString()
+                't' -> { expect("true"); true }
+                'f' -> { expect("false"); false }
+                'n' -> { expect("null"); null }
+                else -> parseNumber()
+            }
+        }
+
+        private fun parseObject(): Map<String, Any?> {
+            pos++ // '{'
+            skipWs()
+            val map = LinkedHashMap<String, Any?>()
+            if (pos < s.length && s[pos] == '}') { pos++; return map }
+            while (true) {
+                skipWs()
+                val key = parseString()
+                skipWs()
+                if (pos >= s.length || s[pos] != ':') throw IllegalArgumentException("Expected :")
+                pos++
+                map[key] = parseValue()
+                skipWs()
+                if (pos >= s.length) throw IllegalArgumentException("Unterminated object")
+                when (s[pos]) {
+                    ',' -> pos++
+                    '}' -> { pos++; return map }
+                    else -> throw IllegalArgumentException("Unexpected char in object")
+                }
+            }
+        }
+
+        private fun parseArray(): List<Any?> {
+            pos++ // '['
+            skipWs()
+            val list = ArrayList<Any?>()
+            if (pos < s.length && s[pos] == ']') { pos++; return list }
+            while (true) {
+                list.add(parseValue())
+                skipWs()
+                if (pos >= s.length) throw IllegalArgumentException("Unterminated array")
+                when (s[pos]) {
+                    ',' -> pos++
+                    ']' -> { pos++; return list }
+                    else -> throw IllegalArgumentException("Unexpected char in array")
+                }
+            }
+        }
+
+        private fun parseString(): String {
+            if (pos >= s.length || s[pos] != '"') throw IllegalArgumentException("Expected string")
+            pos++
+            val sb = StringBuilder()
+            while (pos < s.length) {
+                val ch = s[pos++]
+                when (ch) {
+                    '"' -> return sb.toString()
+                    '\\' -> {
+                        if (pos >= s.length) throw IllegalArgumentException("Unterminated escape")
+                        when (val esc = s[pos++]) {
+                            '"', '\\', '/' -> sb.append(esc)
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (pos + 4 > s.length) throw IllegalArgumentException("Bad unicode")
+                                sb.append(s.substring(pos, pos + 4).toInt(16).toChar())
+                                pos += 4
+                            }
+                            else -> throw IllegalArgumentException("Invalid escape")
+                        }
+                    }
+                    else -> sb.append(ch)
+                }
+            }
+            throw IllegalArgumentException("Unterminated string")
+        }
+
+        private fun parseNumber(): Number {
+            val start = pos
+            if (s[pos] == '-') pos++
+            while (pos < s.length && (s[pos].isDigit() || s[pos] in ".eE+-")) pos++
+            val raw = s.substring(start, pos)
+            return raw.toLongOrNull() ?: raw.toDouble()
+        }
+
+        private fun expect(lit: String) {
+            if (!s.startsWith(lit, pos)) throw IllegalArgumentException("Expected $lit")
+            pos += lit.length
         }
     }
 }
