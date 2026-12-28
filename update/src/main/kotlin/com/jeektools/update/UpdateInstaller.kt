@@ -173,7 +173,7 @@ class UpdateInstaller(
                 session.commit(pending.intentSender)
             }
         } catch (_: Exception) {
-            runCatching { installer.abandonSession(id) }
+            try { installer.abandonSession(id) } catch (_: Exception) {}
             fail(info, "session_error")
             throw UpdateFailure("session_error")
         }
@@ -384,7 +384,7 @@ class UpdateInstaller(
     }
 
     private fun abandon() {
-        record.optInt("sessionId", -1).takeIf { it >= 0 }?.let { runCatching { installer.abandonSession(it) } }
+        record.optInt("sessionId", -1).takeIf { it >= 0 }?.let { try { installer.abandonSession(it) } catch (_: Exception) {} }
         confirmation = null
     }
 
